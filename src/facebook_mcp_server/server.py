@@ -1,243 +1,276 @@
+"""MCP transport and tool schemas. Tools return JSON, never Python repr strings."""
+
+from __future__ import annotations
+
 import asyncio
-import os
-import sys
+import json
 import logging
-import requests
-from mcp.server.models import InitializationOptions
+import sys
+from typing import Any
+
+import mcp.server.stdio
 import mcp.types as types
 from mcp.server import NotificationOptions, Server
-import mcp.server.stdio
-from pydantic import AnyUrl
-from typing import Any
-from dotenv import load_dotenv
+from mcp.server.models import InitializationOptions
+
+from .approvals import ApprovalNotFoundError, ApprovalStore
+from .audit import AuditLogger
+from .config import ConfigurationError, Settings
+from .graph import FacebookGraphClient, GraphApiError
+from .service import FacebookOperationsService
+from .tokens import EnvironmentTokenProvider, TokenProviderError
+
+logger = logging.getLogger("facebook_mcp_server")
 
 
-# Load environment variables from .env file
-load_dotenv()
+def _tool(name: str, description: str, properties: dict[str, Any], required: list[str]) -> types.Tool:
+    return types.Tool(
+        name=name,
+        description=description,
+        inputSchema={"type": "object", "properties": properties, "required": required, "additionalProperties": False},
+    )
 
-# Reconfigure UnicodeEncodeError prone default (i.e. windows-1252) to utf-8
-if sys.platform == "win32" and os.environ.get('PYTHONIOENCODING') is None:
-    sys.stdin.reconfigure(encoding="utf-8")
-    sys.stdout.reconfigure(encoding="utf-8")
-    sys.stderr.reconfigure(encoding="utf-8")
 
-logger = logging.getLogger('facebook_mcp_server')
-logger.info("Starting Facebook MCP Server")
+ACTOR = {
+    "type": "string",
+    "minLength": 1,
+    "description": "Human or service identity initiating the operation; stored in audit log.",
+}
+PAGE_ID = {"type": "string", "minLength": 1}
+DRY_RUN = {"type": "boolean", "default": True, "description": "When true, preview only; no Meta write occurs."}
 
-# Replace with your Facebook Page access token and Page ID
-PAGE_ACCESS_TOKEN = os.environ.get("FACEBOOK_PAGE_ACCESS_TOKEN")
-PAGE_ID = os.environ.get("FACEBOOK_PAGE_ID")
 
-# Facebook Graph API endpoint
-GRAPH_API_VERSION = "v18.0"
-GRAPH_API_BASE_URL = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
+def read_tools() -> list[types.Tool]:
+    return [
+        _tool(
+            "facebook_list_page_posts",
+            "READ ONLY: list posts for a configured Facebook Page.",
+            {
+                "page_id": PAGE_ID,
+                "actor": ACTOR,
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25},
+            },
+            ["page_id", "actor"],
+        ),
+        _tool(
+            "facebook_read_post_comments",
+            "READ ONLY: read comments for a Page post.",
+            {
+                "page_id": PAGE_ID,
+                "post_id": {"type": "string", "minLength": 1},
+                "actor": ACTOR,
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
+            },
+            ["page_id", "post_id", "actor"],
+        ),
+        _tool(
+            "facebook_connection_health",
+            "READ ONLY: verify token and Page permissions without exposing secrets.",
+            {"page_id": PAGE_ID, "actor": ACTOR},
+            ["page_id", "actor"],
+        ),
+    ]
 
-class FacebookManager:
-    def post_to_facebook(self, message: str) -> dict[str, Any]:
-        """Posts a message to the Facebook Page."""
-        url = f"{GRAPH_API_BASE_URL}/{PAGE_ID}/feed"
-        params = {
-            "message": message,
-            "access_token": PAGE_ACCESS_TOKEN,
-        }
-        response = requests.post(url, params=params)
-        return response.json()
 
-    def reply_to_comment(self, post_id: str, comment_id: str, message: str) -> dict[str, Any]:
-        """Replies to a comment on a specific post."""
-        url = f"{GRAPH_API_BASE_URL}/{comment_id}/comments"
-        params = {
-            "message": message,
-            "access_token": PAGE_ACCESS_TOKEN,
-        }
-        response = requests.post(url, params=params)
-        return response.json()
+def write_tools() -> list[types.Tool]:
+    return [
+        _tool(
+            "facebook_draft_text_post",
+            "WRITE (approval required): create a draft for a text post; it does not publish.",
+            {
+                "page_id": PAGE_ID,
+                "message": {"type": "string", "minLength": 1, "maxLength": 5000},
+                "actor": ACTOR,
+                "dry_run": DRY_RUN,
+            },
+            ["page_id", "message", "actor"],
+        ),
+        _tool(
+            "facebook_draft_comment_reply",
+            "WRITE (approval required): create a draft reply; it does not post publicly.",
+            {
+                "page_id": PAGE_ID,
+                "comment_id": {"type": "string", "minLength": 1},
+                "message": {"type": "string", "minLength": 1, "maxLength": 5000},
+                "actor": ACTOR,
+                "dry_run": DRY_RUN,
+            },
+            ["page_id", "comment_id", "message", "actor"],
+        ),
+        _tool(
+            "facebook_draft_hide_comment",
+            "WRITE (approval required): create a draft to hide a comment; it does not hide it.",
+            {"page_id": PAGE_ID, "comment_id": {"type": "string", "minLength": 1}, "actor": ACTOR, "dry_run": DRY_RUN},
+            ["page_id", "comment_id", "actor"],
+        ),
+        _tool(
+            "facebook_draft_delete_post",
+            "WRITE (approval required): draft a destructive post deletion; it never deletes immediately.",
+            {"page_id": PAGE_ID, "post_id": {"type": "string", "minLength": 1}, "actor": ACTOR, "dry_run": DRY_RUN},
+            ["page_id", "post_id", "actor"],
+        ),
+        _tool(
+            "facebook_draft_delete_comment",
+            "WRITE (approval required): draft a destructive comment deletion; it never deletes immediately.",
+            {
+                "page_id": PAGE_ID,
+                "comment_id": {"type": "string", "minLength": 1},
+                "actor": ACTOR,
+                "dry_run": DRY_RUN,
+            },
+            ["page_id", "comment_id", "actor"],
+        ),
+        _tool(
+            "facebook_approve",
+            "WRITE (approval required): execute a previously drafted operation. Defaults to dry run.",
+            {"approval_id": {"type": "string", "minLength": 1}, "actor": ACTOR, "dry_run": DRY_RUN},
+            ["approval_id", "actor"],
+        ),
+    ]
 
-    def get_page_posts(self) -> dict[str, Any]:
-        """Retrieves posts published on the Facebook Page."""
-        url = f"{GRAPH_API_BASE_URL}/{PAGE_ID}/posts"
-        params = {
-            "access_token": PAGE_ACCESS_TOKEN,
-            "fields": "id,message,created_time",
-        }
-        response = requests.get(url, params=params)
-        return response.json()
 
-    def get_post_comments(self, post_id: str) -> dict[str, Any]:
-        """Retrieves comments for a specific post."""
-        url = f"{GRAPH_API_BASE_URL}/{post_id}/comments"
-        params = {
-            "access_token": PAGE_ACCESS_TOKEN,
-            "fields": "id,message,from,created_time",
-        }
-        response = requests.get(url, params=params)
-        return response.json()
+def json_content(payload: dict[str, Any]) -> list[types.TextContent]:
+    return [types.TextContent(type="text", text=json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str))]
 
-    def filter_negative_comments(self, comments: dict[str, Any]) -> list[dict[str, Any]]:
-        """Filters negative comments based on a simple keyword list."""
-        negative_keywords = ["bad", "terrible", "awful", "hate", "dislike", "problem", "issue"]
-        negative_comments = []
-        if 'data' in comments:
-            for comment in comments['data']:
-                if 'message' in comment:
-                    for keyword in negative_keywords:
-                        if keyword in comment['message'].lower():
-                            negative_comments.append(comment)
-                            break
-        return negative_comments
-    
-    def delete_post(self, post_id: str) -> dict[str, Any]:
-        """Deletes a post from the Facebook Page."""
-        url = f"{GRAPH_API_BASE_URL}/{post_id}"
-        params = {
-            "access_token": PAGE_ACCESS_TOKEN,
-        }
-        response = requests.delete(url, params=params)
-        return response.json()
 
-    def delete_comment(self, comment_id: str) -> dict[str, Any]:
-        """Deletes a comment from a post."""
-        url = f"{GRAPH_API_BASE_URL}/{comment_id}"
-        params = {
-            "access_token": PAGE_ACCESS_TOKEN,
-        }
-        response = requests.delete(url, params=params)
-        return response.json()
+def _string(arguments: dict[str, Any], name: str) -> str:
+    value = arguments.get(name)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} is required")
+    return value.strip()
 
-async def main():
-    logger.info("Starting Facebook MCP Server")
 
-    fb_manager = FacebookManager()
-    server = Server("facebook-manager")
+def _limit(arguments: dict[str, Any], default: int) -> int:
+    value = arguments.get("limit", default)
+    if not isinstance(value, int) or not 1 <= value <= 100:
+        raise ValueError("limit must be between 1 and 100")
+    return value
 
-    # Register handlers
-    logger.debug("Registering handlers")
 
-    @server.list_tools()
+async def build_service() -> tuple[FacebookOperationsService, FacebookGraphClient]:
+    settings = Settings.from_environment()
+    graph = FacebookGraphClient(settings, EnvironmentTokenProvider())
+    return FacebookOperationsService(
+        graph, ApprovalStore(settings.approval_store_path), AuditLogger(settings.audit_log_path)
+    ), graph
+
+
+async def run_server() -> None:
+    if sys.platform == "win32" and getattr(sys.stdout, "reconfigure", None):
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
+    try:
+        service, graph = await build_service()
+    except ConfigurationError as error:
+        logger.error("Facebook MCP configuration is invalid: %s", error)
+        raise
+
+    server: Any = Server("facebook-operations")
+
+    @server.list_tools()  # type: ignore[untyped-decorator]
     async def handle_list_tools() -> list[types.Tool]:
-        """List available tools"""
-        return [
-            types.Tool(
-                name="post_to_facebook",
-                description="Posts a message to the Facebook Page",
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "message": {"type": "string", "description": "Message to post"},
-                    },
-                    "required": ["message"],
-                },
-            ),
-            types.Tool(
-                name="reply_to_comment",
-                description="Replies to a comment on a specific post",
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "post_id": {"type": "string", "description": "ID of the post"},
-                        "comment_id": {"type": "string", "description": "ID of the comment"},
-                        "message": {"type": "string", "description": "Reply message"},
-                    },
-                    "required": ["post_id", "comment_id", "message"],
-                },
-            ),
-            types.Tool(
-                name="get_page_posts",
-                description="Retrieves posts published on the Facebook Page",
-                inputSchema={"type": "object", "properties": {}},
-            ),
-            types.Tool(
-                name="get_post_comments",
-                description="Retrieves comments for a specific post",
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "post_id": {"type": "string", "description": "ID of the post"},
-                    },
-                    "required": ["post_id"],
-                },
-            ),
-            types.Tool(
-                name="filter_negative_comments",
-                description="Filters negative comments from a post",
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "post_id": {"type": "string", "description": "ID of the post"},
-                    },
-                    "required": ["post_id"],
-                },
-            ),
-            types.Tool(
-                name="delete_post",
-                description="Deletes a post from the Facebook Page.",
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "post_id": {"type": "string", "description": "ID of the post to delete."},
-                    },
-                    "required": ["post_id"],
-                },
-            ),
-            types.Tool(
-                name="delete_comment",
-                description="Deletes a comment from a post.",
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "comment_id": {"type": "string", "description": "ID of the comment to delete."},
-                    },
-                    "required": ["comment_id"],
-                },
-            ),
-        ]
+        return [*read_tools(), *write_tools()]
 
-    @server.call_tool()
-    async def handle_call_tool(name: str, arguments: dict[str, Any] | None) -> list[types.TextContent | types.ImageContent | types.EmbeddedResource]:
-        """Handle tool execution requests"""
+    @server.call_tool()  # type: ignore[untyped-decorator]
+    async def handle_call_tool(name: str, arguments: dict[str, Any] | None) -> list[types.TextContent]:
+        args = arguments or {}
         try:
-            if name == "post_to_facebook":
-                result = fb_manager.post_to_facebook(arguments["message"])
-                return [types.TextContent(type="text", text=str(result))]
-            elif name == "reply_to_comment":
-                result = fb_manager.reply_to_comment(arguments["post_id"], arguments["comment_id"], arguments["message"])
-                return [types.TextContent(type="text", text=str(result))]
-            elif name == "get_page_posts":
-                result = fb_manager.get_page_posts()
-                return [types.TextContent(type="text", text=str(result))]
-            elif name == "get_post_comments":
-                result = fb_manager.get_post_comments(arguments["post_id"])
-                return [types.TextContent(type="text", text=str(result))]
-            elif name == "filter_negative_comments":
-                comments = fb_manager.get_post_comments(arguments["post_id"])
-                result = fb_manager.filter_negative_comments(comments)
-                return [types.TextContent(type="text", text=str(result))]
-            elif name == "delete_post":
-                result = fb_manager.delete_post(arguments["post_id"])
-                return [types.TextContent(type="text", text=str(result))]
-            elif name == "delete_comment":
-                result = fb_manager.delete_comment(arguments["comment_id"])
-                return [types.TextContent(type="text", text=str(result))]
+            actor = _string(args, "actor")
+            if name == "facebook_list_page_posts":
+                result = await service.list_page_posts(
+                    page_id=_string(args, "page_id"), actor=actor, limit=_limit(args, 25)
+                )
+            elif name == "facebook_read_post_comments":
+                result = await service.read_post_comments(
+                    page_id=_string(args, "page_id"),
+                    post_id=_string(args, "post_id"),
+                    actor=actor,
+                    limit=_limit(args, 50),
+                )
+            elif name == "facebook_connection_health":
+                result = await service.connection_health(page_id=_string(args, "page_id"), actor=actor)
+            elif name == "facebook_draft_text_post":
+                result = await service.draft_text_post(
+                    page_id=_string(args, "page_id"),
+                    message=_string(args, "message"),
+                    actor=actor,
+                    dry_run=bool(args.get("dry_run", True)),
+                )
+            elif name == "facebook_draft_comment_reply":
+                result = await service.draft_comment_reply(
+                    page_id=_string(args, "page_id"),
+                    comment_id=_string(args, "comment_id"),
+                    message=_string(args, "message"),
+                    actor=actor,
+                    dry_run=bool(args.get("dry_run", True)),
+                )
+            elif name == "facebook_draft_hide_comment":
+                result = await service.draft_hide_comment(
+                    page_id=_string(args, "page_id"),
+                    comment_id=_string(args, "comment_id"),
+                    actor=actor,
+                    dry_run=bool(args.get("dry_run", True)),
+                )
+            elif name == "facebook_draft_delete_post":
+                result = await service.draft_delete_post(
+                    page_id=_string(args, "page_id"),
+                    post_id=_string(args, "post_id"),
+                    actor=actor,
+                    dry_run=bool(args.get("dry_run", True)),
+                )
+            elif name == "facebook_draft_delete_comment":
+                result = await service.draft_delete_comment(
+                    page_id=_string(args, "page_id"),
+                    comment_id=_string(args, "comment_id"),
+                    actor=actor,
+                    dry_run=bool(args.get("dry_run", True)),
+                )
+            elif name == "facebook_approve":
+                result = await service.approve(
+                    approval_id=_string(args, "approval_id"), actor=actor, dry_run=bool(args.get("dry_run", True))
+                )
             else:
-                raise ValueError(f"Unknown tool: {name}")
+                return json_content({"ok": False, "error": {"code": "unknown_tool", "message": "Unknown tool"}})
+            return json_content({"ok": True, "data": result})
+        except (GraphApiError, TokenProviderError, ApprovalNotFoundError, ValueError) as error:
+            logger.warning("Facebook MCP tool failed: %s", type(error).__name__)
+            return json_content(
+                {
+                    "ok": False,
+                    "error": {"code": _error_code(error), "message": "The operation could not be completed safely."},
+                }
+            )
 
-        except Exception as e:
-            return [types.TextContent(type="text", text=f"Error: {str(e)}")]
-
-    async with mcp.server.stdio.stdio_server() as (read_stream, write_stream):
-        logger.info("Server running with stdio transport")
-        await server.run(
-            read_stream,
-            write_stream,
-            InitializationOptions(
-                server_name="facebook",
-                server_version="0.1.0",
-                capabilities=server.get_capabilities(
-                    notification_options=NotificationOptions(),
-                    experimental_capabilities={},
+    try:
+        async with mcp.server.stdio.stdio_server() as (read_stream, write_stream):
+            await server.run(
+                read_stream,
+                write_stream,
+                InitializationOptions(
+                    server_name="facebook-operations",
+                    server_version="0.2.0",
+                    capabilities=server.get_capabilities(
+                        notification_options=NotificationOptions(), experimental_capabilities={}
+                    ),
                 ),
-            ),
-        )
+            )
+    finally:
+        await graph.aclose()
+
+
+def _error_code(error: Exception) -> str:
+    if isinstance(error, GraphApiError):
+        return error.code
+    if isinstance(error, ApprovalNotFoundError):
+        return "approval_not_found"
+    if isinstance(error, TokenProviderError):
+        return "token_unavailable"
+    return "invalid_request"
+
+
+def main() -> None:
+    asyncio.run(run_server())
+
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

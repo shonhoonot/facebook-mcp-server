@@ -1,14 +1,38 @@
 [project]
 name = "facebook-mcp-server"
-version = "0.1.0"
-description = "A simple facebook MCP server"
+version = "0.2.0"
+description = "Production-safe, multi-Page Facebook operations MCP server"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "httpx>=0.28.1",
     "mcp[cli]>=1.5.0",
-    "requests>=2.0.0"
+    "python-dotenv>=1.0.1"
 ]
+
+[dependency-groups]
+dev = [
+    "mypy>=1.15.0",
+    "pytest>=8.3.5",
+    "pytest-asyncio>=0.25.3",
+    "ruff>=0.11.0"
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+files = ["src"]
 
 [build-system]
 requires = [ "hatchling"]
